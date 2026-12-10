@@ -132,6 +132,60 @@ def _inspect_file(job: tuple[str, str, str]) -> tuple[list[str], list[tuple]]:
 
     return local_issues, local_sigs
 
+def diff_and_audit(store, out_md: str | None, workers: int) -> int:
+    from pathlib import Path
+    from arraylake import Client
+
+    # 1. Map live Arraylake repos -> (domain_prefix, exp, freq) -> current release(s)
+    client = Client()
+    repo_releases: dict[str, str] = {}
+    for summary in client.list_repos(ORG):
+        repo = client.get_repo(f"{ORG}/{summary.name}")
+        meta = getattr(repo, "metadata", None) or getattr(summary, "metadata", None) or {}
+        repo_releases[summary.name] = str(meta.get("release", ""))
+
+    # 2. Walk S3 release folders and keep the latest rYYYYMMDD per (domain, exp, freq, grid)
+    latest_s3: dict[tuple[str, str, str, str], tuple[str, str, int, float]] = {}
+    frontier: list[str | None] = [None]
+    with cf.ThreadPoolExecutor(16) as pool:
+        while frontier:
+            next_frontier: list[str | None] = []
+            for p, res in zip(frontier, pool.map(lambda pre: store.list_with_delimiter(prefix=pre), frontier)):
+                nc_objs = [o for o in res["objects"] if o["path"].endswith(".nc")]
+                if nc_objs and p:
+                    parts = p.rstrip("/").split("/")
+                    # e.g. northeast_pacific/full_domain/seasonal_reforecast/monthly/raw/r20250922
+                    if len(parts) >= 6:
+                        key = (parts[0], parts[2], parts[3], parts[4])
+                        rel = parts[5]
+                        prev = latest_s3.get(key)
+                        if prev is None or rel > prev[0]:
+                            latest_s3[key] = (rel, p, len(nc_objs), sum(o["size"] for o in nc_objs) / 1e9)
+                for cp in res["common_prefixes"]:
+                    next_frontier.append(cp.rstrip("/") + "/")
+            frontier = next_frontier
+
+    # 3. Check whether each latest S3 release appears in the matching Arraylake repo's metadata
+    all_live_rel_text = " ".join(repo_releases.values())
+    new_releases: list[tuple[str, int, float]] = []
+    for (dom, exp, freq, grid), (rel, path, n_files, gb) in sorted(latest_s3.items()):
+        if rel not in all_live_rel_text:
+            new_releases.append((path, n_files, gb))
+
+    if not new_releases:
+        print("[diff] All latest S3 releases are already ingested in Arraylake.")
+        return 0
+
+    lines = ["## New NOAA CEFI S3 Releases Detected\n"]
+    for path, n_files, gb in new_releases:
+        print(f"[diff] NEW: {path} ({n_files} .nc, {gb:.1f} GB)", flush=True)
+        rc = run_preflight(path, workers=workers, scan_all=False)
+        badge = "PASSED (virtual-ready)" if rc == 0 else "FAILED (check chunking/layout)"
+        lines.append(f"- `{path}` ({n_files} `.nc`, {gb:.1f} GB) — Preflight: **{badge}**")
+
+    if out_md:
+        Path(out_md).write_text("\n".join(lines) + "\n")
+    return 10  # distinct exit code signaling updates found
 
 def run_preflight(prefix: str, workers: int, scan_all: bool) -> int:
     store = make_store()
@@ -238,9 +292,14 @@ def main() -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--list", action="store_true", help="List all S3 release prefixes and Arraylake repos")
     g.add_argument("--prefix", help="S3 prefix to audit (domain, experiment, grid, or specific rYYYYMMDD folder)")
+    g.add_argument("--diff", action="store_true", help="Detect un-ingested S3 releases and run preflight on them")
+    ap.add_argument("--diff-md", help="Write Markdown summary to this path when --diff finds new releases")
     ap.add_argument("--all", action="store_true", help="Inspect every .nc file header instead of anchors + size outliers")
     ap.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 8))
     args = ap.parse_args()
+
+    if args.diff:
+        return diff_and_audit(make_store(), args.diff_md, args.workers)
 
     if args.list:
         return list_catalog(make_store())
