@@ -1082,9 +1082,16 @@ def validate_store(store, product: str, plan: dict, results: list[dict], max_win
             assert "valid_time" in ds[v].coords, (tg, v, "valid_time missing")
             if grid == "raw":
                 assert "geolon" in ds[v].coords and "geolat" in ds[v].coords, (tg, v, "geolon/geolat missing")
-            sample = ds[v].isel(time=0, member=0, step=0).isel(
-                {d: slice(0, 200) for d in ds[v].dims[3:]}
-            ).values
+            for attempt in range(4):
+                try:
+                    sample = ds[v].isel(time=0, member=0, step=0).isel(
+                        {d: slice(0, 200) for d in ds[v].dims[3:]}
+                    ).values
+                    break
+                except Exception:  # noqa: BLE001
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.5 * (attempt + 1))
             leaked = int((np.abs(np.nan_to_num(sample, nan=0.0)) > 1e19).sum())
             assert leaked == 0, f"{tg}/{v}: {leaked} unmasked 1e20 fill cells leaked through xarray!"
         print(f"  [xarray] {tg}: 6 variables open cleanly with coords & NaN masking; sizes={dict(ds.sizes)}", flush=True)
