@@ -389,6 +389,134 @@ def load_cached(product: str) -> list[dict]:
     cdir = cache_dir(product)
     return [pickle.loads(p.read_bytes()) for p in sorted(cdir.glob("*.pkl"))]
 
+# --------------------------------------------------------------------------- #
+# PRE-FLIGHT CHECKS
+# --------------------------------------------------------------------------- #
+
+def _preflight_worker(job: tuple[str, str, str, str, bool]) -> tuple[list[str], list[tuple]]:
+    import h5py
+    import obstore as obs
+
+    grid, var, _, path, check_extra_vars = job
+    store = source_store()
+    local_issues: list[str] = []
+    local_sigs: list[tuple] = []
+    expected_vars = {var, f"{var}_anom"} | ({"geolon", "geolat"} if grid == "raw" else set())
+
+    with h5py.File(Reader(obs.open_reader(store, path, buffer_size=128 * 1024)), "r") as f:
+        if check_extra_vars:
+            found_2d = {k for k in f.keys() if isinstance(f[k], h5py.Dataset) and len(f[k].shape) >= 2}
+            extra = found_2d - expected_vars
+            if extra:
+                local_issues.append(f"[EXTRA VAR] {path}: unexpected dataset(s) {sorted(extra)}")
+
+        for nm in (var, f"{var}_anom"):
+            if nm not in f:
+                local_issues.append(f"[MISSING VAR] {path}: missing {nm!r}")
+                continue
+            d = f[nm]
+            if d.chunks is None:
+                local_issues.append(f"[UNCHUNKED / NON-VIRTUAL] {path}/{nm}: chunks=None (compression={d.compression})")
+            attr_fill = d.attrs.get("_FillValue")
+            attr_fill = None if attr_fill is None else float(np.asarray(attr_fill).ravel()[0])
+            local_sigs.append((grid, nm, d.shape, d.chunks, d.compression, str(d.dtype), repr(attr_fill)))
+
+    return local_issues, local_sigs
+
+
+def phase_preflight(product: str, workers: int = 8, scan_all: bool = False) -> int:
+    store = source_store()
+    t0 = time.time()
+    issues: list[str] = []
+    sigs: dict[tuple[str, str], set] = defaultdict(set)
+    by_gv: dict[tuple[str, str], list[tuple[str, str, float]]] = defaultdict(list)
+
+    # 1. Fast S3 listing check across 100% of files (~0.4s)
+    raw_pre = prefix_of(product, "raw")
+    raw_listing = {o["path"] for b in store.list(prefix=raw_pre) for o in b}
+    for st in ("ocean_static.nc", "ice_static.nc"):
+        if raw_pre + st not in raw_listing:
+            issues.append(f"[MISSING STATIC] {raw_pre + st}")
+
+    for grid in GRIDS:
+        pre = prefix_of(product, grid)
+        for b in store.list(prefix=pre):
+            for o in b:
+                if not o["path"].endswith(".nc"):
+                    continue
+                info = parse_name(o["path"])
+                if info:
+                    var, init = info
+                    by_gv[(grid, var)].append((init, o["path"], o["size"] / 1e6))
+
+    init_sets = {gv: frozenset(x[0] for x in rows) for gv, rows in by_gv.items()}
+    if len(set(init_sets.values())) > 1:
+        issues.append(
+            f"[INIT MISMATCH] Inconsistent init counts across (grid, var): "
+            f"{ {k: len(v) for k, v in init_sets.items()} }"
+        )
+
+    # 2. Pick anchors + random sample + any file whose S3 byte size deviates >15% from median
+    anchor_inits = set(cfg_of(product)["full_inits"])
+    jobs: list[tuple[str, str, str, str, bool]] = []
+    n_outliers = 0
+
+    for (grid, var), rows in sorted(by_gv.items()):
+        rows.sort(key=lambda x: x[0])
+        med_mb = float(np.median([x[2] for x in rows]))
+        inits = [x[0] for x in rows]
+        rng = np.random.default_rng(int(hashlib.sha1(f"{product}/{grid}/{var}".encode()).hexdigest()[:8], 16))
+        rand_picks = set(rng.choice(inits, size=min(3, len(inits)), replace=False).tolist())
+        must_check = anchor_inits | {inits[0], inits[-1]} | rand_picks
+
+        for init, path, mb in rows:
+            is_size_outlier = abs(mb - med_mb) > 0.15 * med_mb
+            if is_size_outlier:
+                n_outliers += 1
+            if scan_all or init in must_check or is_size_outlier:
+                jobs.append((grid, var, init, path, init in anchor_inits))
+
+    total_files = sum(len(v) for v in by_gv.values())
+    mode = "full" if scan_all else f"smart sample + {n_outliers} size outlier(s)"
+    print(f"[preflight:{product}] Scanning {len(jobs)}/{total_files} S3 headers ({mode}, {workers} processes)...", flush=True)
+
+    with cf.ProcessPoolExecutor(min(workers, max(1, len(jobs)))) as pool:
+        for i, (loc_iss, loc_sigs) in enumerate(pool.map(_preflight_worker, jobs), 1):
+            issues.extend(loc_iss)
+            for s in loc_sigs:
+                sigs[(s[0], s[1])].add(s[2:])
+            if i % 50 == 0 or i == len(jobs):
+                print(f"  [preflight:{product}] {i}/{len(jobs)} files ({time.time() - t0:.1f}s)", flush=True)
+
+    for (grid, nm), variants in sorted(sigs.items()):
+        bv = nm.removesuffix("_anom")
+        mb_vals = [x[2] for x in by_gv[(grid, bv)]]
+        size_str = f"{min(mb_vals):.1f}..{max(mb_vals):.1f} MB"
+        if len(variants) > 1:
+            issues.append(f"[INCONSISTENT LAYOUT] {grid}/{nm} varies across inits: {variants}")
+        shape, chunks, comp, dt, fv = next(iter(variants))
+        status = "WARN (NON-VIRTUAL!)" if chunks is None else "OK (virtual-ready)"
+        print(
+            f"  [{status:19s}] {grid:6s}/{nm:12s} | shape={shape} | chunks={str(chunks):18s} "
+            f"| comp={str(comp):5s} | _FillValue={fv:6s} | file_size={size_str}",
+            flush=True,
+        )
+
+    print(f"[preflight:{product}] Completed in {time.time() - t0:.1f}s.", flush=True)
+    if issues:
+        print(f"\n[preflight:{product}] FAILED — {len(issues)} upstream fidelity / virtualization issue(s):")
+        for msg in issues[:15]:
+            print(f"  ! {msg}")
+        if len(issues) > 15:
+            print(f"  ... and {len(issues) - 15} more.")
+        return 2
+
+    print(f"[preflight:{product}] PASSED — all checked variables are chunked, uniform, and ready for pure virtualization.")
+    return 0
+
+# --------------------------------------------------------------------------- #
+# PARSE
+# --------------------------------------------------------------------------- #
 
 def phase_parse(product: str, workers: int) -> None:
     store = source_store()
@@ -594,7 +722,7 @@ def valid_times_2d(inits: list[str]) -> np.ndarray:
     return np.array(rows, dtype="datetime64[ns]")
 
 
-def build_plan(product: str, results: list[dict]) -> dict:
+def build_plan(product: str, results: list[dict], allow_native_fallback: bool = False) -> dict:
     transpose = cfg_of(product)["transpose"]
     static_arrays, static_source = build_static_plan(product, results)
     plan: dict = {"static": static_arrays, "static_source": static_source, "groups": {}}
@@ -642,15 +770,23 @@ def build_plan(product: str, results: list[dict]) -> dict:
             bv = nm[: -len("_anom")] if nm.endswith("_anom") else nm
             per_init = [by_init[i][bv]["arrays"][nm] for i in inits]
             chunked_inits = [m for m in per_init if not m["contiguous"]]
-            assert chunked_inits, f"[{grid}/{nm}] no chunked initializations found"
+            if chunked_inits:
+                sigs = {
+                    (m["dims"], m["shape"], m["chunks"], json.dumps(m["zarr_meta"]["codecs"], sort_keys=True))
+                    for m in chunked_inits
+                }
+                assert len(sigs) == 1, f"[{grid}/{nm}] layout/chunks/codecs vary across chunked inits: {sigs}"
+                m0 = chunked_inits[0]
+                src_chunks = m0["chunks"]
+                template_meta = m0["zarr_meta"]
+            else:
+                assert nm != bv, f"[{grid}/{nm}] primary variable has no chunked initializations"
+                bv_m0 = by_init[inits[0]][bv]["arrays"][bv]
+                assert not bv_m0["contiguous"], f"[{grid}/{bv}] base variable is also contiguous"
+                m0 = per_init[0]
+                src_chunks = bv_m0["chunks"]
+                template_meta = bv_m0["zarr_meta"]
 
-            sigs = {
-                (m["dims"], m["shape"], m["chunks"], json.dumps(m["zarr_meta"]["codecs"], sort_keys=True))
-                for m in chunked_inits
-            }
-            assert len(sigs) == 1, f"[{grid}/{nm}] layout/chunks/codecs vary across chunked inits: {sigs}"
-
-            m0 = chunked_inits[0]
             for i, m in zip(inits, per_init):
                 assert (m["dims"], m["shape"]) == (m0["dims"], m0["shape"]), (
                     f"[{grid}/{nm}] outlier init {i} shape/dims {(m['dims'], m['shape'])} != {(m0['dims'], m0['shape'])}"
@@ -682,20 +818,20 @@ def build_plan(product: str, results: list[dict]) -> dict:
             arrays_plan[nm] = {
                 "base_var": bv,
                 "transpose": transpose,
-                "contiguous": False,
+                "contiguous": not bool(chunked_inits),
                 "src_shape": m0["shape"],
-                "src_chunks": m0["chunks"],
+                "src_chunks": src_chunks,
                 "spatial_dims": expected_spatial,
                 "fill_kind": kind,
                 "fill_val": fill_val,
                 "attrs": attrs,
-                "template_meta": m0["zarr_meta"],
-                "per_init_manifests": [m["manifest"] for m in per_init],
+                "template_meta": template_meta,
+                "per_init_manifests": [{} if m["contiguous"] else m["manifest"] for m in per_init],
                 "native_inits": native_inits,
             }
             extra = f" | native_outliers={len(native_inits)}" if native_inits else ""
-            print(f"  [{target_group(grid)}/{nm:12s}] {len(inits)} inits | src_chunks={m0['chunks']} "
-                  f"contiguous=False | fill={kind}({fill_val:g}){extra}", flush=True)
+            print(f"  [{target_group(grid)}/{nm:12s}] {len(inits)} inits | src_chunks={src_chunks} "
+                  f"contiguous={not bool(chunked_inits)} | fill={kind}({fill_val:g}){extra}", flush=True)
 
         plan["groups"][grid] = {
             "target": target_group(grid),
@@ -704,6 +840,26 @@ def build_plan(product: str, results: list[dict]) -> dict:
             "file_attrs": coord_carrier["chk"]["file_attrs"],
             "arrays": arrays_plan,
         }
+
+    non_virtual = [
+        (gp["target"], nm, len(ap["native_inits"]), ap["src_shape"])
+        for gp in plan["groups"].values()
+        for nm, ap in gp["arrays"].items()
+        if ap["native_inits"]
+    ]
+    if non_virtual:
+        print("\n" + "!" * 78, flush=True)
+        print("  WARNING: UPSTREAM UNCHUNKED ARRAYS DETECTED (VIRTUALIZATION BROKEN)", flush=True)
+        for tg, nm, n_sl, shp in non_virtual:
+            raw_gb = (n_sl * int(np.prod(shp)) * 4) / 1e9
+            print(f"  - {tg}/{nm}: {n_sl} init slice(s) have chunks=None (~{raw_gb:.1f} GB uncompressed to backfill natively)", flush=True)
+        print("!" * 78 + "\n", flush=True)
+        if not allow_native_fallback:
+            raise SystemExit(
+                "Aborting: pass --allow-native-fallback to write unchunked slices natively, "
+                "or wait for upstream S3 re-chunking."
+            )
+    
     return plan
 
 
@@ -835,11 +991,35 @@ def write_data_group(store, grid: str, gplan: dict, static_arrays: dict) -> None
                     c_coord = [t_idx, idx4[0], idx4[1], idx4[2], idx4[3]]
                 refs.append(ic.VirtualChunkSpec(c_coord, url, int(off), int(length)))
 
-        failed = sync(store.set_virtual_refs_async("/" + node, refs, validate_containers=True))
-        if failed:
-            raise ValueError(f"{node}: {len(failed)} virtual refs point outside authorized containers")
+        if refs:
+            failed = sync(store.set_virtual_refs_async("/" + node, refs, validate_containers=True))
+            if failed:
+                raise ValueError(f"{node}: {len(failed)} virtual refs point outside authorized containers")
 
-def backfill_native_outliers(store, gplan: dict) -> None:
+def dry_run_t_indices(plan: dict, results: list[dict], grid: str, max_windows: int) -> dict[str, set[int]] | None:
+    if max_windows <= 0:
+        return None
+    t_map = {init: k for k, init in enumerate(plan["groups"][grid]["inits"])}
+    per_nm = defaultdict(list)
+    for r in results:
+        if r["grid"] != grid:
+            continue
+        t_idx = t_map[r["init"]]
+        for nm, win_dict in r["truth"].items():
+            for idx4 in sorted(win_dict):
+                per_nm[nm].append(t_idx)
+    out = {}
+    for nm, t_list in per_nm.items():
+        if len(t_list) > max_windows:
+            picks = sorted(set(np.round(np.linspace(0, len(t_list) - 1, max_windows)).astype(int)))
+            t_list = [t_list[i] for i in picks]
+        out[nm] = {0, *t_list}
+    return out
+
+
+def backfill_native_outliers(
+    store, gplan: dict, only_t: dict[str, set[int]] | None = None, workers: int = 4
+) -> None:
     if not any(ap["native_inits"] for ap in gplan["arrays"].values()):
         return
     import h5py
@@ -848,20 +1028,35 @@ def backfill_native_outliers(store, gplan: dict) -> None:
 
     s3 = source_store()
     zgrp = zarr.open_group(store, path=gplan["target"], mode="r+")
+
+    def fetch_slice(nm: str, ap: dict, t_idx: int, s3_path: str) -> tuple[int, np.ndarray]:
+        with h5py.File(Reader(obs.open_reader(s3, s3_path, buffer_size=8 * 1024 * 1024)), "r") as f:
+            arr = np.asarray(f[nm][...], dtype=np.float32)
+        if ap["fill_kind"] == "nan" or np.isnan(ap["fill_val"]):
+            arr = _masked_f32(arr)
+        if ap["transpose"]:
+            arr = np.transpose(arr, (1, 0, 2, 3))
+        return t_idx, arr
+
     for nm, ap in sorted(gplan["arrays"].items()):
-        if not ap["native_inits"]:
+        todo = [
+            (t_idx, p) for t_idx, p in ap["native_inits"]
+            if only_t is None or t_idx in only_t.get(nm, set())
+        ]
+        if not todo:
             continue
         za = zgrp[nm]
-        for t_idx, s3_path in ap["native_inits"]:
-            raw_bytes = bytes(obs.get(s3, s3_path).bytes())
-            with h5py.File(io.BytesIO(raw_bytes), "r") as f:
-                arr = np.asarray(f[nm][...], dtype=np.float32)
-            if ap["fill_kind"] == "nan" or np.isnan(ap["fill_val"]):
-                arr = _masked_f32(arr)
-            if ap["transpose"]:
-                arr = np.transpose(arr, (1, 0, 2, 3))
-            za[t_idx, :, :, :, :] = arr
-            print(f"  [native-outlier] wrote {gplan['target']}/{nm}[t={t_idx}] from {s3_path.rsplit('/', 1)[-1]}", flush=True)
+        t0 = time.time()
+        with cf.ThreadPoolExecutor(workers) as pool:
+            futs = [pool.submit(fetch_slice, nm, ap, t_idx, p) for t_idx, p in todo]
+            for i, fut in enumerate(cf.as_completed(futs), 1):
+                t_idx, arr = fut.result()
+                za[t_idx, :, :, :, :] = arr
+                if i % 10 == 0 or i == len(todo):
+                    print(
+                        f"  [native-backfill] {gplan['target']}/{nm}: {i}/{len(todo)} slices ({time.time() - t0:.0f}s)",
+                        flush=True,
+                    )
 
 # --------------------------------------------------------------------------- #
 # Phase 3: Validation (Xarray consumer check + parallel SHA-1 verification)
@@ -906,8 +1101,9 @@ def validate_store(store, product: str, plan: dict, results: list[dict], max_win
         g = r["grid"]
         t_idx = t_lookup[g][r["init"]]
         for nm, win_dict in r["truth"].items():
+            win_chunks = r["arrays"][nm]["chunks"]
             for idx4, want_sha in sorted(win_dict.items()):
-                per_array_items[(g, nm)].append((g, nm, t_idx, idx4, want_sha))
+                per_array_items[(g, nm)].append((g, nm, t_idx, idx4, win_chunks, want_sha))
 
     flat_items = []
     for key in sorted(per_array_items):
@@ -922,15 +1118,16 @@ def validate_store(store, product: str, plan: dict, results: list[dict], max_win
     bad = []
 
     def check_one(item):
-        g, nm, t_idx, idx4, want = item
+        g, nm, t_idx, idx4, win_chunks, want = item
         arr = zgroups[target_group(g)][nm]
         if transpose:
             src_shape = (arr.shape[2], arr.shape[1], *arr.shape[3:])
-            src_chunks = (arr.chunks[2], arr.chunks[1], *arr.chunks[3:])
+            src_chunks = win_chunks or (arr.chunks[2], arr.chunks[1], *arr.chunks[3:])
             sl_src = chunk_slices(src_shape, src_chunks, idx4)
             sl_zarr = (t_idx, sl_src[1], sl_src[0], *sl_src[2:])
         else:
-            sl_zarr = (t_idx, *chunk_slices(arr.shape[1:], arr.chunks[1:], idx4))
+            src_chunks = win_chunks or arr.chunks[1:]
+            sl_zarr = (t_idx, *chunk_slices(arr.shape[1:], src_chunks, idx4))
 
         for attempt in range(4):
             try:
@@ -967,17 +1164,31 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--product", choices=list(PRODUCTS), required=True)
     g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--preflight", action="store_true")
     g.add_argument("--parse", action="store_true")
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--write", action="store_true")
     g.add_argument("--validate", action="store_true")
     ap.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 4))
     ap.add_argument("--max-windows", type=int, default=0, help="Cap SHA-1 windows per array during validation (0 = all)")
+    ap.add_argument(
+        "--allow-native-fallback",
+        action="store_true",
+        help="Allow writing unchunked (chunks=None) variables as native Zarr chunks instead of aborting",
+    )
+    ap.add_argument(
+        "--preflight-all",
+        action="store_true",
+        help="Scan every S3 file header during --preflight instead of anchors + size outliers",
+    )
     args = ap.parse_args()
 
     product = args.product
     c = cfg_of(product)
 
+    if args.preflight:
+        return phase_preflight(product, args.workers, scan_all=args.preflight_all)
+    
     if args.parse:
         phase_parse(product, args.workers)
         return 0
@@ -985,7 +1196,7 @@ def main() -> int:
     results = load_cached(product)
     assert results and not [r for r in results if "error" in r], "Cache empty or has errors; run --parse first"
     print(f"Loaded {len(results)} cached parse records for {product!r}", flush=True)
-    plan = build_plan(product, results)
+    plan = build_plan(product, results, allow_native_fallback=args.allow_native_fallback)
 
     if args.dry_run:
         import icechunk as ic
@@ -1002,7 +1213,8 @@ def main() -> int:
         write_static_group(s.store, plan["static"], plan["static_source"])
         for grid in GRIDS:
             write_data_group(s.store, grid, plan["groups"][grid], plan["static"])
-            backfill_native_outliers(s.store, plan["groups"][grid])
+            only_t = dry_run_t_indices(plan, results, grid, args.max_windows)
+            backfill_native_outliers(s.store, plan["groups"][grid], only_t=only_t, workers=args.workers)
         s.commit("dry-run")
 
         ro = mem.readonly_session("main").store
@@ -1042,7 +1254,7 @@ def main() -> int:
         gp = plan["groups"][grid]
         s = repo.writable_session("main")
         write_data_group(s.store, grid, gp, plan["static"])
-        backfill_native_outliers(s.store, gp)
+        backfill_native_outliers(s.store, gp, workers=args.workers)
         msg = f"Add {gp['target']}: virtual FMRC ({len(gp['inits'])} inits x 6 vars incl. *_anom, {c['release']})"
         print(f"Committed {gp['target']}: {s.commit(msg)}", flush=True)
 
