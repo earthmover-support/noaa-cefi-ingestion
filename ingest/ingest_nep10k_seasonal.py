@@ -126,9 +126,20 @@ def target_group(grid: str) -> str:
     return "native/monthly" if grid == "raw" else "regrid/monthly"
 
 
+_SHARED_STORE = None
+
+
 def source_store():
-    import obstore as obs
-    return obs.store.S3Store(BUCKET, region=REGION, skip_signature=True)
+    global _SHARED_STORE
+    if _SHARED_STORE is None:
+        import obstore as obs
+        _SHARED_STORE = obs.store.S3Store(
+            BUCKET,
+            region=REGION,
+            skip_signature=True,
+            client_options={"timeout": "300s", "connect_timeout": "30s"},
+        )
+    return _SHARED_STORE
 
 
 class Reader(io.RawIOBase):
@@ -206,8 +217,13 @@ def parse_task(path: str, product: str, grid: str, init: str, var: str, retries:
     for attempt in range(1, retries + 1):
         try:
             return _parse_file(path, product, grid, init, var)
-        except OSError as exc:
-            # Transient S3 HTTP stream/connection drops -> exponential backoff + jitter
+        except (AssertionError, ValueError, KeyError) as exc:
+            return {
+                "path": path, "grid": grid, "init": init, "var": var,
+                "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                "trace": traceback.format_exc()[-1500:],
+            }
+        except Exception as exc:  # noqa: BLE001 — catches obstore GenericError + OSError
             if attempt == retries:
                 return {
                     "path": path, "grid": grid, "init": init, "var": var,
@@ -215,13 +231,6 @@ def parse_task(path: str, product: str, grid: str, init: str, var: str, retries:
                     "trace": traceback.format_exc()[-1500:],
                 }
             time.sleep((1.5 ** attempt) + random.uniform(0.2, 1.0))
-        except Exception as exc:  # noqa: BLE001
-            # Fail fast on AssertionError / ValueError so real schema/chunk bugs aren't retried
-            return {
-                "path": path, "grid": grid, "init": init, "var": var,
-                "error": f"{type(exc).__name__}: {str(exc)[:300]}",
-                "trace": traceback.format_exc()[-1500:],
-            }
 
 
 def _parse_file(path: str, product: str, grid: str, init: str, var: str) -> dict:
@@ -232,7 +241,12 @@ def _parse_file(path: str, product: str, grid: str, init: str, var: str) -> dict
     from virtualizarr.parsers import HDFParser
 
     store = source_store()
-    with h5py.File(Reader(obs.open_reader(store, path, buffer_size=512 * 1024)), "r") as f:
+    raw_bytes = bytes(obs.get(store, path).bytes())
+    mem_store = obs.store.MemoryStore()
+    obs.put(mem_store, path, raw_bytes)
+    f = h5py.File(io.BytesIO(raw_bytes), "r")
+
+    try:
         file_attrs = {k: _json_safe(v) for k, v in f.attrs.items() if k not in DROP_FILE_ATTRS}
         chk: dict = {
             "member": tuple(int(m) for m in np.asarray(f["member"][:]).ravel()),
@@ -262,7 +276,7 @@ def _parse_file(path: str, product: str, grid: str, init: str, var: str) -> dict
 
         vz_ds = None
         if chunked_names:
-            reg = ObjectStoreRegistry({SOURCE_URL: store})
+            reg = ObjectStoreRegistry({SOURCE_URL: mem_store})
             other_3d = [k for k in f.keys() if k not in chunked_names and getattr(f[k], "ndim", 0) >= 3]
             drop = sorted(set(other_3d + list(SCALARS)))
             vz_ds = vz.open_virtual_dataset(
@@ -289,59 +303,33 @@ def _parse_file(path: str, product: str, grid: str, init: str, var: str) -> dict
             t_win: dict = {}
 
             if d.chunks is None:
-                assert d.compression is None and not d._filters, f"{path}/{nm}: contiguous dataset has unexpected filters"
-                offset = d.id.get_offset()
-                length = int(d.id.get_storage_size())
-                itemsize = int(d.dtype.itemsize)
-                assert offset is not None and offset > 0 and length == int(d.nbytes) and itemsize == 4, (
-                    f"{path}/{nm}: unallocated or unexpected contiguous array (offset={offset}, bytes={length}/{d.nbytes})"
-                )
-                n0, n1, ny, nx = (int(x) for x in d.shape)
-                cy = next((c for c in (204, 272, 136, 408) if ny % c == 0), ny)
-                eff_chunks = (1, 1, cy, nx)
-                grid_shape = (n0, n1, ny // cy, 1)
-                chunk_bytes = cy * nx * itemsize
-                endian = "big" if (d.dtype.byteorder == ">" or (d.dtype.byteorder == "=" and sys.byteorder == "big")) else "little"
-
-                zarr_meta = {
-                    "zarr_format": 3,
-                    "node_type": "array",
-                    "shape": [n0, n1, ny, nx],
-                    "data_type": "float32",
-                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": list(eff_chunks)}},
-                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                    "fill_value": "NaN",
-                    "codecs": [{"name": "bytes", "configuration": {"endian": endian}}],
-                    "attributes": {},
-                }
-
-                manifest = {}
-                for i0 in range(grid_shape[0]):
-                    for i1 in range(grid_shape[1]):
-                        for i2 in range(grid_shape[2]):
-                            elem_off = ((i0 * n1 + i1) * ny + i2 * cy) * nx
-                            byte_off = int(offset) + elem_off * itemsize
-                            manifest[(i0, i1, i2, 0)] = (f"{SOURCE_URL}/{path}", byte_off, chunk_bytes)
-
-                assert len(manifest) == int(np.prod(grid_shape)), f"{path}/{nm}: manifest count mismatch"
-                assert sum(v[2] for v in manifest.values()) == length, f"{path}/{nm}: byte sum != storage size"
-
-                seed = int(hashlib.sha1(f"{grid}/{init}/{nm}".encode()).hexdigest()[:8], 16)
-                rng = np.random.default_rng(seed)
+                assert nm != var, f"{path}/{nm}: expected chunked HDF5 dataset, got chunks=None"
+                ref_chunks = tuple(int(x) for x in f[var].chunks)
+                grid_shape = tuple(-(-n // c) for n, c in zip(d.shape, ref_chunks))
                 if is_full:
-                    full_arr = d[...]
-                    classify_values(full_arr, attr_fill, hdf_fill, cls)
-                    sample_idxs = {(0, 0, 0, 0), (grid_shape[0] - 1, grid_shape[1] - 1, grid_shape[2] - 1, 0)}
-                    while len(sample_idxs) < min(24, len(manifest)):
-                        sample_idxs.add(tuple(int(rng.integers(n)) for n in grid_shape))
-                    for idx in sorted(sample_idxs):
-                        t_win[idx] = sha(full_arr[chunk_slices(d.shape, eff_chunks, idx)])
-                    del full_arr
+                    pick = list(itertools.product(*[range(n) for n in grid_shape]))
                 else:
-                    idx = tuple(int(rng.integers(n)) for n in grid_shape)
-                    block = d[chunk_slices(d.shape, eff_chunks, idx)]
+                    seed = int(hashlib.sha1(f"{grid}/{init}/{nm}".encode()).hexdigest()[:8], 16)
+                    rng = np.random.default_rng(seed)
+                    pick = [tuple(int(rng.integers(n)) for n in grid_shape)]
+                full_arr = np.asarray(d[...], dtype=np.float32)
+                for idx in pick:
+                    block = full_arr[chunk_slices(d.shape, ref_chunks, idx)]
                     t_win[idx] = sha(block)
                     classify_values(block, attr_fill, hdf_fill, cls)
+
+                arrays_meta[nm] = {
+                    "dims": dims,
+                    "shape": tuple(int(x) for x in d.shape),
+                    "chunks": None,
+                    "contiguous": True,
+                    "attr_fill": attr_fill,
+                    "hdf_fill": hdf_fill,
+                    "clean_attrs": clean_attrs,
+                    "zarr_meta": None,
+                    "manifest": {},
+                    "classes": cls,
+                }
             else:
                 eff_chunks = tuple(int(x) for x in d.chunks)
                 grid_shape = tuple(-(-n // c) for n, c in zip(d.shape, eff_chunks))
@@ -354,7 +342,7 @@ def _parse_file(path: str, product: str, grid: str, init: str, var: str) -> dict
                 )
                 zarr_meta = ma.metadata.to_dict()
                 manifest = {
-                    tuple(int(x) for x in k.split(".")): (ent["path"], int(ent["offset"]), int(ent["length"]))
+                    tuple(int(x) for x in k.split(".")): (f"{SOURCE_URL}/{path}", int(ent["offset"]), int(ent["length"]))
                     for k, ent in m_dict.items()
                 }
                 if is_full:
@@ -368,26 +356,29 @@ def _parse_file(path: str, product: str, grid: str, init: str, var: str) -> dict
                     t_win[idx] = sha(block)
                     classify_values(block, attr_fill, hdf_fill, cls)
 
-            arrays_meta[nm] = {
-                "dims": dims,
-                "shape": tuple(int(x) for x in d.shape),
-                "chunks": eff_chunks,
-                "contiguous": d.chunks is None,
-                "attr_fill": attr_fill,
-                "hdf_fill": hdf_fill,
-                "clean_attrs": clean_attrs,
-                "zarr_meta": zarr_meta,
-                "manifest": manifest,
-                "classes": cls,
-            }
+                arrays_meta[nm] = {
+                    "dims": dims,
+                    "shape": tuple(int(x) for x in d.shape),
+                    "chunks": eff_chunks,
+                    "contiguous": False,
+                    "attr_fill": attr_fill,
+                    "hdf_fill": hdf_fill,
+                    "clean_attrs": clean_attrs,
+                    "zarr_meta": zarr_meta,
+                    "manifest": manifest,
+                    "classes": cls,
+                }
+
             if t_win:
                 truth[nm] = t_win
 
-    return {
-        "path": path, "grid": grid, "init": init, "var": var,
-        "chk": chk, "coords": coord_arrays if init == cfg_of(product)["full_inits"][0] else {},
-        "arrays": arrays_meta, "truth": truth,
-    }
+        return {
+            "path": path, "grid": grid, "init": init, "var": var,
+            "chk": chk, "coords": coord_arrays if init == cfg_of(product)["full_inits"][0] else {},
+            "arrays": arrays_meta, "truth": truth,
+        }
+    finally:
+        f.close()
 
 
 def _cache_file(product: str, grid: str, init: str, var: str) -> Path:
@@ -424,7 +415,7 @@ def phase_parse(product: str, workers: int) -> None:
     n_bad = 0
 
     if todo:
-        with cf.ProcessPoolExecutor(workers) as pool:
+        with cf.ThreadPoolExecutor(workers) as pool:
             futs = [pool.submit(parse_task, *j) for j in todo]
             for i, fut in enumerate(cf.as_completed(futs), 1):
                 r = fut.result()
@@ -650,13 +641,21 @@ def build_plan(product: str, results: list[dict]) -> dict:
         for nm in all_array_names:
             bv = nm[: -len("_anom")] if nm.endswith("_anom") else nm
             per_init = [by_init[i][bv]["arrays"][nm] for i in inits]
-            sigs = {
-                (m["dims"], m["shape"], m["chunks"], m["contiguous"], json.dumps(m["zarr_meta"]["codecs"], sort_keys=True))
-                for m in per_init
-            }
-            assert len(sigs) == 1, f"[{grid}/{nm}] layout/chunks/codecs vary across inits: {sigs}"
+            chunked_inits = [m for m in per_init if not m["contiguous"]]
+            assert chunked_inits, f"[{grid}/{nm}] no chunked initializations found"
 
-            m0 = per_init[0]
+            sigs = {
+                (m["dims"], m["shape"], m["chunks"], json.dumps(m["zarr_meta"]["codecs"], sort_keys=True))
+                for m in chunked_inits
+            }
+            assert len(sigs) == 1, f"[{grid}/{nm}] layout/chunks/codecs vary across chunked inits: {sigs}"
+
+            m0 = chunked_inits[0]
+            for i, m in zip(inits, per_init):
+                assert (m["dims"], m["shape"]) == (m0["dims"], m0["shape"]), (
+                    f"[{grid}/{nm}] outlier init {i} shape/dims {(m['dims'], m['shape'])} != {(m0['dims'], m0['shape'])}"
+                )
+
             expected_lead_mem = ("lead", "member") if transpose else ("member", "lead")
             expected_spatial = ("jh", "ih") if grid == "raw" else ("lat", "lon")
             assert m0["dims"][:2] == expected_lead_mem and m0["dims"][2:] == expected_spatial, (grid, nm, m0["dims"])
@@ -674,10 +673,16 @@ def build_plan(product: str, results: list[dict]) -> dict:
                 )
                 attrs["cefi_base_variable"] = bv
 
+            native_inits = [
+                (t_idx, by_init[init][bv]["path"])
+                for t_idx, (init, m) in enumerate(zip(inits, per_init))
+                if m["contiguous"]
+            ]
+
             arrays_plan[nm] = {
                 "base_var": bv,
                 "transpose": transpose,
-                "contiguous": m0["contiguous"],
+                "contiguous": False,
                 "src_shape": m0["shape"],
                 "src_chunks": m0["chunks"],
                 "spatial_dims": expected_spatial,
@@ -686,9 +691,11 @@ def build_plan(product: str, results: list[dict]) -> dict:
                 "attrs": attrs,
                 "template_meta": m0["zarr_meta"],
                 "per_init_manifests": [m["manifest"] for m in per_init],
+                "native_inits": native_inits,
             }
+            extra = f" | native_outliers={len(native_inits)}" if native_inits else ""
             print(f"  [{target_group(grid)}/{nm:12s}] {len(inits)} inits | src_chunks={m0['chunks']} "
-                  f"contiguous={m0['contiguous']} | fill={kind}({fill_val:g})", flush=True)
+                  f"contiguous=False | fill={kind}({fill_val:g}){extra}", flush=True)
 
         plan["groups"][grid] = {
             "target": target_group(grid),
@@ -832,6 +839,29 @@ def write_data_group(store, grid: str, gplan: dict, static_arrays: dict) -> None
         if failed:
             raise ValueError(f"{node}: {len(failed)} virtual refs point outside authorized containers")
 
+def backfill_native_outliers(store, gplan: dict) -> None:
+    if not any(ap["native_inits"] for ap in gplan["arrays"].values()):
+        return
+    import h5py
+    import obstore as obs
+    import zarr
+
+    s3 = source_store()
+    zgrp = zarr.open_group(store, path=gplan["target"], mode="r+")
+    for nm, ap in sorted(gplan["arrays"].items()):
+        if not ap["native_inits"]:
+            continue
+        za = zgrp[nm]
+        for t_idx, s3_path in ap["native_inits"]:
+            raw_bytes = bytes(obs.get(s3, s3_path).bytes())
+            with h5py.File(io.BytesIO(raw_bytes), "r") as f:
+                arr = np.asarray(f[nm][...], dtype=np.float32)
+            if ap["fill_kind"] == "nan" or np.isnan(ap["fill_val"]):
+                arr = _masked_f32(arr)
+            if ap["transpose"]:
+                arr = np.transpose(arr, (1, 0, 2, 3))
+            za[t_idx, :, :, :, :] = arr
+            print(f"  [native-outlier] wrote {gplan['target']}/{nm}[t={t_idx}] from {s3_path.rsplit('/', 1)[-1]}", flush=True)
 
 # --------------------------------------------------------------------------- #
 # Phase 3: Validation (Xarray consumer check + parallel SHA-1 verification)
@@ -972,6 +1002,7 @@ def main() -> int:
         write_static_group(s.store, plan["static"], plan["static_source"])
         for grid in GRIDS:
             write_data_group(s.store, grid, plan["groups"][grid], plan["static"])
+            backfill_native_outliers(s.store, plan["groups"][grid])
         s.commit("dry-run")
 
         ro = mem.readonly_session("main").store
@@ -1011,6 +1042,7 @@ def main() -> int:
         gp = plan["groups"][grid]
         s = repo.writable_session("main")
         write_data_group(s.store, grid, gp, plan["static"])
+        backfill_native_outliers(s.store, gp)
         msg = f"Add {gp['target']}: virtual FMRC ({len(gp['inits'])} inits x 6 vars incl. *_anom, {c['release']})"
         print(f"Committed {gp['target']}: {s.commit(msg)}", flush=True)
 
